@@ -1,0 +1,173 @@
+// Catalog Console's own domain model — Product/Plan/Feature/Tenant/... — lives in a
+// dedicated local PostgreSQL database (DBeaver-managed), never Neon. See
+// ~/.claude/plans/sparkling-skipping-wombat.md for the full architecture and why.
+//
+// This is the ONLY database Console owns. OryCMS/catalog's existing Neon DB is read via
+// a separate, hand-rolled pg.Pool client (src/lib/catalog-reader.ts) — not Prisma — since
+// Console doesn't own that schema and must never migrate it.
+
+generator client {
+  provider      = "prisma-client-js"
+  output        = "../generated/prisma-console"
+  binaryTargets = ["native", "windows"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("CONSOLE_DATABASE_URL")
+}
+
+model Product {
+  id                  String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug                String       @unique
+  name                String
+  provisioningBaseUrl String?      @map("provisioning_base_url")
+  serviceTokenRef     String?      @map("service_token_ref")
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  plans               Plan[]
+  features            Feature[]
+  deployments         Deployment[]
+  tenants             Tenant[]
+
+  @@map("products")
+}
+
+model Plan {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId       String        @map("product_id") @db.Uuid
+  slug            String
+  name            String
+  billingCycle    String?       @map("billing_cycle")
+  displayPriceRef String?       @map("display_price_ref")
+  product         Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  planFeatures    PlanFeature[]
+  tenants         Tenant[]
+
+  @@unique([productId, slug])
+  @@map("plans")
+}
+
+model Feature {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId    String        @map("product_id") @db.Uuid
+  key          String
+  label        String
+  limitType    String?       @map("limit_type")
+  product      Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  planFeatures PlanFeature[]
+
+  @@unique([productId, key])
+  @@map("features")
+}
+
+model PlanFeature {
+  planId     String  @map("plan_id") @db.Uuid
+  featureId  String  @map("feature_id") @db.Uuid
+  limitValue Int?    @map("limit_value")
+  plan       Plan    @relation(fields: [planId], references: [id], onDelete: Cascade)
+  feature    Feature @relation(fields: [featureId], references: [id], onDelete: Cascade)
+
+  @@id([planId, featureId])
+  @@map("plan_features")
+}
+
+model Deployment {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId  String   @map("product_id") @db.Uuid
+  label      String
+  baseApiUrl String   @map("base_api_url")
+  region     String?
+  status     String   @default("active")
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  tenants    Tenant[]
+
+  @@map("deployments")
+}
+
+model Tenant {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId             String    @map("product_id") @db.Uuid
+  planId                String?   @map("plan_id") @db.Uuid
+  deploymentId          String?   @map("deployment_id") @db.Uuid
+  /// References catalog_users.id in the shared Neon DB — a plain VarChar(64), NOT a native
+  /// UUID (confirmed against orynticlabs-web's prisma/schema.prisma; fixing the Phase 0
+  /// speculative @db.Uuid typing here).
+  catalogUserId         String?   @map("catalog_user_id")
+  status                String    @default("pending_provisioning")
+  externalTenantId      String?   @map("external_tenant_id")
+  businessDatabaseName  String?   @map("business_database_name")
+  publicUrl             String?   @map("public_url")
+  /// Display fields for Console's own Tenant list/detail UI — entered by the operator at manual
+  /// provisioning time (Phase 2), or taken from the catalog purchase webhook payload once
+  /// ingestion is automatic (Phase 3). Never a copy read out of catalog's own database.
+  businessName          String?   @map("business_name")
+  ownerEmail            String?   @map("owner_email")
+  /// Set when a provisioning attempt fails, so a `provisioning_failed` tenant shows WHY instead
+  /// of just sitting stuck — see architecture doc §3.
+  lastProvisioningError String?   @map("last_provisioning_error")
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  provisionedAt         DateTime? @map("provisioned_at") @db.Timestamptz(6)
+
+  product        Product         @relation(fields: [productId], references: [id])
+  plan           Plan?           @relation(fields: [planId], references: [id])
+  deployment     Deployment?     @relation(fields: [deploymentId], references: [id])
+  apiCredentials ApiCredential[]
+
+  @@unique([productId, catalogUserId])
+  @@index([productId, status])
+  @@map("tenants")
+}
+
+model ApiCredential {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  productId  String    @map("product_id") @db.Uuid
+  label      String
+  tokenHash  String    @map("token_hash")
+  scopes     String[]
+  status     String    @default("active")
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(6)
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  tenant     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("api_credentials")
+}
+
+model ConsoleStaffRole {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email     String   @unique
+  role      String
+  productId String?  @map("product_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("console_staff_roles")
+}
+
+model AuditLog {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  actorEmail  String?  @map("actor_email")
+  action      String
+  targetType  String   @map("target_type")
+  targetId    String?  @map("target_id")
+  before      Json?
+  after       Json?
+  triggeredBy String   @map("triggered_by")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("audit_logs")
+}
+
+model WebhookDelivery {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  direction   String
+  eventType   String    @map("event_type")
+  payload     Json
+  status      String    @default("pending")
+  attempts    Int       @default(0)
+  lastError   String?   @map("last_error")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deliveredAt DateTime? @map("delivered_at") @db.Timestamptz(6)
+
+  @@map("webhook_deliveries")
+}
